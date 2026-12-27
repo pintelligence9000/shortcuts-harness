@@ -21,6 +21,15 @@ PATH = r"(?:[a-zA-Z0-9_-]{1,48}/){0,4}[a-zA-Z0-9_-]{1,48}(?:\.[a-zA-Z0-9_-]{1,24
 PATHS = rf"\A{PATH}(?:\n{PATH}){{0,11}}\z"
 DUPE = r"(?im)^([^\n]+)$(?:\n[^\n]*)*\n\1$"
 FENCE = r"(?s)\A\s*```[a-zA-Z0-9_+#.-]*[ \t]*\r?\n(.*?)\r?\n```\s*\z"
+# Replies that apologize or decline instead of returning source.
+REFUSAL = (
+    r"(?i)\A\s*(?:rate limit exceeded|usage limit reached|too many requests|service unavailable|достигнут лимит|сервис недоступен"
+    r"|I(?: can(?:no|['’])t| am unable to| am not able to|['’]m unable to|['’]m not able to) (?:\w+ ){0,2}"
+    r"(?:assist|help|fulfil|provide|comply|create|generate|write|complete|do)"
+    r"|(?:(?:I['’]m|I am) )?(?:(?:so|very) )?(?:sorry|I apologi[sz]e|unfortunately|as an AI)\b[^\n]{0,80}"
+    r"\b(?:can(?:no|['’])t|won['’]t|unable to|not able to|not something I can)\b)"
+)
+WRAPPER = r"(?i)\A\s*(?:(?:here(?:['’]s| is| are)|sure|certainly|of course|below is)\b[^\n]*\n\s*)?```"
 DEFAULTS = dict(
     Step="0",
     Operation="scan",
@@ -28,6 +37,12 @@ DEFAULTS = dict(
     Feedback="Implement the next planned file.",
     Report="Project review is still in progress.",
     FixSlot="0",
+    # An edit waiting for its first accepted write: a file number, "any" or "0".
+    Unapplied="0",
+)
+UNAPPLIED = (
+    "The review passed, but your requested change was not applied. Open the project again. "
+    "Choose Make Changes with a file path on the first line, or Continue to keep it as it is."
 )
 MENU = {
     "New Project": "new",
@@ -330,14 +345,15 @@ class Agent(Flow):
                     "Change",
                     "What should change? To edit one file, put its path on the first line.\n@{Paths}",
                 )
-            self.bind("EditPath", self.match("Change", r"\A[^\r\n]+"))
             self.require("Change", r"\S", "Describe the change before continuing.")
+            self.find_edit_path()
             self.let("Goal", "@{Goal}\nLatest requested change (takes priority): @{Change}")
             self.let("Feedback", "Apply this change where relevant: @{Change}")
             self.let("Operation", "scan")
             self.let("FixSlot", "0")
             self.let("Status", "WORKING")
             self.let("Report", DEFAULTS["Report"])
+            self.let("Unapplied", "any")
         self.let("Running", "yes")
         with self.when(self.match("Mode", r"\A(?:export|rename)\z")):
             self.let("Running", "no")
@@ -353,6 +369,15 @@ class Agent(Flow):
         self.checkpoint()
         if self.variant == "main" or self.variant.startswith("fixture"):
             self.remember_project()
+
+    def find_edit_path(self):
+        # Keyboards capitalize the first letter and leave trailing spaces.
+        self.bind("EditPath", self.match("Change", r"\A\s*[^\r\n]+"))
+        self.bind("EditPath", self.replace("EditPath", r"\A\s+|\s+\z", ""))
+        with self.when(self.match("EditPath", rf"\A{PATH}\z")):
+            self.let("Lookup", "@{EditPath}\n@{Paths}")
+            with self.when(self.match("Lookup", r"(?i)\A([^\n]+)\n(?:[^\n]+\n)*\1(?:\n|\z)"), 101):
+                self.choose("EditPath", "Files", "@{EditPath} is not in this project. Which file should change?")
 
     def create(self):
         if self.variant == "main":
@@ -464,6 +489,7 @@ class Agent(Flow):
 
     def prepare_files(self):
         # A new folder per run keeps prior sessions and external edits intact.
+        self.let("Restorable", "0")
         with self.each():
             self.file_body(initial=True)
             self.put("path@{N}", "@{Name}")
@@ -480,9 +506,12 @@ class Agent(Flow):
                 self.let("OK", "no")
             with self.eq("Mode", "edit"):
                 self.let("OK", "no")
-                with self.eq("Name", "@{EditPath}"):
+                self.let("Names", "@{Name}\n@{EditPath}")
+                with self.when(self.match("Names", r"(?i)\A([^\n]+)\n\1\z")):
                     self.let("FixSlot", "@{N}")
                     self.let("Operation", "write")
+                    self.let("Unapplied", "@{N}")
+                    self.let("Restorable", "@{N}")
             with self.when(self.match("Body", r"\S")) as missing:
                 self.file_save("Body", "Name")
                 missing()
@@ -603,24 +632,24 @@ Choose Continue to select a model or Export ZIP to copy files without using a mo
             self.let("Invalid", "no")
             with self.when(self.match("Candidate", r"\S"), 101):
                 self.let("Invalid", "Empty response.")
-            with self.when(
-                self.match(
-                    "Candidate",
-                    r"(?i)\A\s*(?:rate limit exceeded|usage limit reached|too many requests|service unavailable|I (?:cannot|can't|am unable to) (?:assist|fulfil|provide|comply)|достигнут лимит|сервис недоступен)",
-                )
-            ):
+            with self.when(self.match("Candidate", REFUSAL)):
                 self.let("Invalid", "No source returned by the service.")
-            with self.when(self.match("Candidate", r"\A\s*```")):
+            with self.when(self.match("Candidate", WRAPPER)):
                 self.let("Invalid", "Incomplete Markdown wrapper.")
             with self.when(self.match("Target", r"(?i)\.html?\z")):
                 with self.when(self.match("Candidate", r"(?is)\A\s*<!doctype\s+html[^>]*>\s*\z")):
                     self.let(
                         "Invalid", "A doctype alone is not a page. Include body, UI and resource links."
                     )
-            for source, reason in [("Current", "Duplicate."), ("Prior", "Rollback to previous code.")]:
-                with self.when(source):
-                    with self.eq("Candidate", "@{" + source + "}"):
-                        self.let("Invalid", reason)
+            with self.when("Current"):
+                with self.eq("Candidate", "@{Current}"):
+                    self.let("Invalid", "Duplicate.")
+            # Question a rollback once. A repeated one may be the only good version.
+            with self.when("Prior"):
+                with self.when("Restorable", 5, "@{Slot}"):
+                    with self.eq("Candidate", "@{Prior}"):
+                        self.let("Invalid", "Rollback to previous code.")
+                        self.let("Restorable", "@{Slot}")
             with self.eq("Invalid", "no") as bad:
                 self.remember_prior("Slot", "Current")
                 self.put("body@{Slot}", "@{Candidate}")
@@ -632,6 +661,9 @@ Choose Continue to select a model or Export ZIP to copy files without using a mo
                 self.let("Operation", "scan")
                 self.let("Feedback", DEFAULTS["Feedback"])
                 self.let("Written", "yes")
+                for pending in ("any", "@{Slot}"):
+                    with self.eq("Unapplied", pending):
+                        self.let("Unapplied", "0")
                 bad()
                 self.short("PreviousFeedback", "Feedback", 650)
                 self.stall("@{Invalid} Return a different, complete @{Target}. @{PreviousFeedback}")
@@ -717,6 +749,12 @@ Choose Continue to select a model or Export ZIP to copy files without using a mo
             self.let("Feedback", "@{Rfeedback}")
             self.let("Status", "COMPLETE")
             self.let("Running", "no")
+            with self.when("Unapplied", 5, "0"):
+                # Say so once. Continue then accepts the project as it is.
+                self.let("Status", "PAUSED")
+                self.let("Feedback", UNAPPLIED)
+                self.let("Unapplied", "0")
+                self.let("Unchanged", "yes")
         with self.eq("Decision", "approve"):
             self.short("Contract", "Rcontract", 600)
             self.put("api@{Slot}", "Interface — @{Contract}")
@@ -771,6 +809,7 @@ Choose Continue to select a model or Export ZIP to copy files without using a mo
     def run(self):
         self.let("Stalls", "0")
         self.let("LastQuestion", "—")
+        self.let("Unchanged", "no")
         self.empty_dict("Attempts")
         with self.when("Running", 4, "yes"):
             with self.group("repeat.count", WFRepeatCount=attachment("Budget")):
@@ -883,6 +922,8 @@ To resume, choose Current Project → Continue or open this folder’s state.jso
                     "Next",
                     "On-device context limit reached. Open this session’s state.json and choose Cloud Pro.",
                 )
+        with self.eq("Unchanged", "yes"):
+            self.let("Next", UNAPPLIED)
         self.tell(
             "@{ProjectName} · @{Status} · Step @{Step} · Files @{Saved}/@{Total}\n"
             "Files → iCloud Drive → Shortcuts → @{Location}\n\n@{Next}"

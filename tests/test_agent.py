@@ -287,6 +287,93 @@ class Tests(unittest.TestCase):
         self.assertIn("Declarations found by text search: function example", self.sim.calls[1])
         self.assertEqual(state["Status"], "COMPLETE")
 
+    def test_refusals_never_replace_source(self):
+        refusals = (
+            "I'm sorry, but I can't assist with that request.",
+            "I\u2019m sorry, but I can\u2019t help with that.",
+            "I can\u2019t assist with that.",
+            "I cannot help you with that.",
+            "I'm unable to provide this file.",
+            "Unfortunately, I am not able to do that.",
+            "Sorry, I won't write this.",
+            "As an AI, I cannot create that.",
+            "Here is a.js:\n```js\nB\n```",
+            "Sure!\n\n```\nB\n```\nThis fixes it.",
+        )
+        for reply in refusals:
+            with self.subTest(reply=reply):
+                state = self.play(PLAN, "A", FIX, reply, "B", PASS, PASS)
+                self.assertEqual((state["Status"], state["body1"], state["prior1"]), ("COMPLETE", "B", "A"))
+                self.assertFalse(any(reply == body for body in self.files.values()))
+
+    def test_source_that_resembles_a_refusal(self):
+        for body in ('const sorry = "I cannot help";', "// Sorry state, see below\nlet a;",
+                     "I = 5\n", "# Here is the plan\n\n```\nnpm start\n```\nDone.",
+                     "<p>Unfortunately, we can't ship there.</p>"):
+            with self.subTest(body=body):
+                self.assertEqual(self.play(PLAN, body, PASS, PASS)["body1"], body)
+
+    def test_repeated_rollback_recovers_good_source(self):
+        state = self.play(PLAN, "GOOD", FIX, "unusable", FIX, "GOOD", "GOOD", PASS, PASS)
+        self.assertEqual((state["Status"], state["body1"], state["prior1"]), ("COMPLETE", "GOOD", "unusable"))
+
+    def test_named_file_can_be_reverted(self):
+        self.play(PLAN, "V1", FIX, "V2", PASS, PASS)
+        state = self.play("V1", PASS, PASS, files=self.files, mode="edit", session=NEXT,
+                          change="a.js\nUndo the last change")
+        self.assertEqual((state["Status"], state["body1"]), ("COMPLETE", "V1"))
+
+    def test_edit_path_case_and_spaces(self):
+        self.play(dict(PLAN, paths="a.js\nsrc/b.css"), "A", "B", PASS, PASS, PASS)
+        files = self.files
+        for i, line in enumerate(("Src/b.css", "src/B.CSS  ", "\n src/b.css\r")):
+            with self.subTest(line=line):
+                state = self.play("C", PASS, PASS, PASS, files=files.copy(), mode="edit",
+                                  session=f"20260102-01010{i}-100", change=line + "\nBigger text")
+                self.assertIn("Act as the developer", self.sim.calls[0])
+                self.assertEqual((state["body1"], state["body2"], state["Status"]), ("A", "C", "COMPLETE"))
+
+    def test_edit_unknown_path_offers_files(self):
+        self.play(dict(PLAN, paths="a.js\nb.js"), "A", "B", PASS, PASS, PASS)
+        state = self.play("C", PASS, PASS, PASS, files=self.files, mode="edit", session=NEXT,
+                          change="bb.js\nFix it", project="b.js")
+        self.assertEqual(self.sim.projects, ["a.js", "b.js"])
+        self.assertEqual((state["body2"], state["Status"]), ("C", "COMPLETE"))
+
+    def test_edit_without_change_is_not_complete(self):
+        self.play(PLAN, "A", PASS, PASS)
+        files = self.files
+        for replies, change in (((PASS, PASS), "Bigger text"), (("A", PASS, PASS), "a.js\nBigger text")):
+            with self.subTest(change=change):
+                state = self.play(*replies, files=files.copy(), mode="edit", session=NEXT, change=change)
+                self.assertEqual((state["Status"], state["body1"]), ("PAUSED", "A"))
+                self.assertIn("was not applied", self.sim.alerts[-1])
+                self.assertIn("was not applied", self.files[f"{WORK}/{NEXT}/REPORT.md"])
+                state = self.play(PASS, files=self.files, mode="resume", session=THIRD)
+                self.assertEqual(state["Status"], "COMPLETE")
+                self.assertNotIn("was not applied", self.sim.alerts[-1])
+
+    def test_edit_of_named_file_tracks_that_file(self):
+        self.play(dict(PLAN, paths="a.js\nb.js"), "A", "B", PASS, PASS, PASS)
+        state = self.play("B", FIX, "A2", PASS, PASS, PASS, files=self.files, mode="edit",
+                          session=NEXT, change="b.js\nBigger text")
+        self.assertEqual((state["body1"], state["body2"], state["Status"]), ("A2", "B", "PAUSED"))
+
+    def test_unapplied_edit_survives_interruption(self):
+        self.play(PLAN, "A", PASS, PASS)
+        with self.assertRaises(StopIteration):
+            self.play(PASS, files=self.files, mode="edit", session=NEXT)
+        state = self.play(PASS, files=self.sim.files, mode="resume", session=THIRD)
+        self.assertEqual(state["Status"], "PAUSED")
+
+    def test_snapshot_without_edit_tracking_still_opens(self):
+        state = self.play(PLAN, "A", PASS, PASS)
+        del state["Unapplied"]
+        files = {ACTIVE: json.dumps(state)}
+        self.assertEqual(self.play(files=files, mode="resume", session=NEXT)["Status"], "COMPLETE")
+        state = self.play("B", PASS, PASS, files=files, mode="edit", session=THIRD, change="a.js\nFix it")
+        self.assertEqual((state["Status"], state["body1"]), ("COMPLETE", "B"))
+
     def test_duplicate_triggers_review(self):
         state = self.play(PLAN, "A", FIX, "A", PASS, PASS)
         self.assertIn("reproduced existing code", self.sim.calls[4])

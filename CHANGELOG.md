@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Reject more refusals and apologies, and code wrapped in a chatty reply, instead of saving them as source.
+- Question a rollback once, then accept it. A file you name in Make Changes can go back to its previous version straight away.
+- Match the file path in Make Changes without regard to case or surrounding spaces. If the path is not in the project, show the file list.
+- Pause instead of reporting COMPLETE when the review passes but a requested change was never written.
+- Ask the reviewer to check that the latest requested change is present.
+
 ## 2.2 · Release candidate
 
 - Renamed the project to Shortcuts-harness. The existing iCloud share, installed shortcut and project folders keep their original names.
