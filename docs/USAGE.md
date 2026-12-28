@@ -48,6 +48,8 @@ Make the text easier to read in dark mode and increase the space between buttons
 Keep the existing layout and class names.
 ```
 
+Capital letters and extra spaces in the path do not matter. If the path is not in the project, the shortcut shows the file list. If the review passes but your change was never written, the run pauses and says so.
+
 Choose a model. The new session keeps the previous folder intact. If you edited the source files yourself, use **Import File Edits** before exporting.
 
 ## Export a ZIP
